@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"unsafe"
 
@@ -87,6 +88,15 @@ func unlockFile(f *os.File) {
 	_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &windows.Overlapped{})
 }
 func syncDirectory(string) error { return nil }
+
+// lockMemory attempts to prevent the process working set from being paged out.
+// On Windows this requires SeWorkingSetPrivilege; we try and log the result.
+func lockMemory() {
+	const minLock = 64 << 20 // 64 MB
+	if err := windows.SetProcessWorkingSetSize(windows.CurrentProcess(), minLock, minLock*4); err != nil {
+		log.Printf("  提示：内存锁定不可用 (%v)，建议开启 BitLocker 全盘加密以防私钥被换出", err)
+	}
+}
 
 func hideVaultDirectory(path string) error {
 	p, err := windows.UTF16PtrFromString(path)

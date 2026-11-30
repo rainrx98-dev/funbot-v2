@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"log"
 	"math/big"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +22,9 @@ var noOpen bool
 func main() {
 	log.SetFlags(log.Ltime)
 
+	// Lock process memory pages before any sensitive data is loaded.
+	lockMemory()
+
 	const defaultAddr = "127.0.0.1:8910"
 	addr := flag.String("addr", defaultAddr, "监听地址（只允许本机）")
 	keyfile := flag.String("keys", defaultKeyfile(), "加密密钥文件")
@@ -30,6 +35,11 @@ func main() {
 	flag.BoolVar(&noOpen, "no-open", false, "不要自动打开浏览器")
 	addKind := flag.String("add", "", "在终端里导号：master / member / derive（一条助记词派生一批）")
 	flag.Parse()
+
+	if *rpc != "" && !strings.HasPrefix(*rpc, "https://") {
+		log.Fatalf("  安全起见，自定义 RPC 只接受 HTTPS 地址（https://…），收到的是 %q", *rpc)
+	}
+
 	if err := initializeVaultLocation(*keyfile); err != nil {
 		log.Fatal(err)
 	}
@@ -62,7 +72,6 @@ func main() {
 
 	chain := NewChain(rpcs, mainnetChainID)
 	if *gwei < 12 {
-
 		log.Fatalf("  gas 价格不能低于 12 gwei（这条链的底价），你给的是 %d", *gwei)
 	}
 	chain.SetGasPrice(new(big.Int).Mul(big.NewInt(*gwei), big.NewInt(1e9)))
@@ -90,19 +99,39 @@ func main() {
 			explicit = true
 		}
 	})
-	listen := ListenAuto
+	listenFn := ListenAuto
 	if explicit {
-		listen = Listen
+		listenFn = Listen
 	}
-	ln, err := listen(*addr)
+	ln, err := listenFn(*addr)
 	if err != nil {
 		log.Fatalf("  %v", err)
 	}
 
+	// Wrap the TCP listener with TLS so the browser session is encrypted.
+	dataDir := filepath.Dir(*keyfile)
+	tlsCert, isNewCert, err := loadOrCreateTLSCert(dataDir)
+	if err != nil {
+		log.Fatalf("  TLS 证书初始化失败：%v", err)
+	}
+	tlsLn := tls.NewListener(ln, &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS13,
+	})
+
 	log.Printf("  密钥文件  %s%s", *keyfile, existsNote(ks.Exists()))
 	log.Printf("  环境      %s · chainId %d", Mainnet.Label, mainnetChainID)
-	url := "http://" + ln.Addr().String() + "/"
+	url := "https://" + ln.Addr().String() + "/"
 	log.Printf("  页面地址：%s", url)
+	if isNewCert {
+		log.Printf("  首次生成本地 HTTPS 证书，浏览器会提示连接不受信任")
+		log.Printf("    Chrome/Edge：点击「高级」→「继续访问 127.0.0.1（不安全）」")
+		log.Printf("    Firefox：点击「高级」→「接受风险并继续」")
+		log.Printf("  证书有效期 10 年，不会重复生成：%s", filepath.Join(dataDir, tlsCertName))
+	}
+	if noOpen || term.IsTerminal(int(os.Stderr.Fd())) {
+		_ = url // already logged above
+	}
 	if !noOpen {
 		go openBrowser(url)
 	}
@@ -128,7 +157,7 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 	}
 	go func() {
-		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(tlsLn); err != nil && err != http.ErrServerClosed {
 			log.Printf("  服务退出：%v", err)
 		}
 	}()

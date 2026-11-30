@@ -161,7 +161,7 @@ func (s *Server) sameOrigin(origin, host string) bool {
 	if err != nil {
 		return false
 	}
-	return u.Scheme == "http" && u.Host == host && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
+	return u.Scheme == "https" && u.Host == host && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, code int, v any) {

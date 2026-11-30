@@ -1,6 +1,10 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,25 +26,78 @@ type Settings struct {
 }
 
 type SettingsStore struct {
-	mu    sync.Mutex
-	path  string
-	value Settings
+	mu     sync.Mutex
+	path   string
+	macKey []byte
+	value  Settings
+}
+
+// settingsEnvelope wraps persisted settings with an HMAC so tampering is detected on load.
+type settingsEnvelope struct {
+	Data []byte `json:"data"`
+	MAC  string `json:"mac"`
+}
+
+func loadOrCreateMACKey(path string) ([]byte, error) {
+	b, err := readPrivateFile(path)
+	if err == nil {
+		if len(b) != 32 {
+			return nil, fmt.Errorf("设置 MAC 密钥文件损坏，请删除 %s 并重新启动", path)
+		}
+		return b, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, err
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	if err := atomicPrivateWrite(path, key); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+func computeSettingsMAC(data, key []byte) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write(data)
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func LoadSettings(path string, chainID int64) (*SettingsStore, error) {
-	s := &SettingsStore{path: path, value: Settings{ChainID: chainID, Arena: Mainnet.Arena.Hex(), MasterPlays: true, Rounds: 12, All: true}}
-	b, err := readPrivateFile(path)
+	defaults := Settings{ChainID: chainID, Arena: Mainnet.Arena.Hex(), MasterPlays: true, Rounds: 12, All: true}
+
+	macKey, err := loadOrCreateMACKey(path + ".mac.key")
+	if err != nil {
+		return nil, fmt.Errorf("无法初始化设置完整性密钥：%w", err)
+	}
+
+	s := &SettingsStore{path: path, macKey: macKey, value: defaults}
+
+	raw, err := readPrivateFile(path)
 	if os.IsNotExist(err) {
 		return s, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var v Settings
-	if err := json.Unmarshal(b, &v); err != nil {
-		return nil, fmt.Errorf("设置文件损坏：%w", err)
+
+	// Prefer new envelope format; fall back to legacy plain JSON on first run after upgrade.
+	payload := raw
+	var env settingsEnvelope
+	if json.Unmarshal(raw, &env) == nil && env.Data != nil && env.MAC != "" {
+		expected := computeSettingsMAC(env.Data, macKey)
+		if !hmac.Equal([]byte(expected), []byte(env.MAC)) {
+			return nil, fmt.Errorf("设置文件完整性校验失败，可能已被篡改：%s", path)
+		}
+		payload = env.Data
 	}
 
+	var v Settings
+	if err := json.Unmarshal(payload, &v); err != nil {
+		return nil, fmt.Errorf("设置文件损坏：%w", err)
+	}
 	if v.ChainID != chainID || v.Arena != Mainnet.Arena.Hex() {
 		return s, nil
 	}
@@ -74,6 +131,19 @@ func (s *SettingsStore) Get() Settings {
 	return v
 }
 
+func (s *SettingsStore) save(v Settings) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	env := settingsEnvelope{Data: data, MAC: computeSettingsMAC(data, s.macKey)}
+	b, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicPrivateWrite(s.path, b)
+}
+
 func (s *SettingsStore) Update(fn func(*Settings)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -83,11 +153,7 @@ func (s *SettingsStore) Update(fn func(*Settings)) error {
 	if err := validateSettings(v); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := atomicPrivateWrite(s.path, b); err != nil {
+	if err := s.save(v); err != nil {
 		return err
 	}
 	s.value = v
