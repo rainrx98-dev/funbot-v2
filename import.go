@@ -17,26 +17,33 @@ import (
 var stdinReader = bufio.NewReader(os.Stdin)
 
 func askPassword(isNew bool) (string, error) {
-	if isNew {
-		fmt.Print("  给密钥文件设一个密码（至少 8 位）: ")
-	} else {
-		fmt.Print("  密钥文件密码: ")
-	}
-	pw, err := readHidden()
-	if err != nil {
-		return "", err
-	}
-	if isNew {
-		fmt.Print("  再输一次: ")
-		again, err := readHidden()
+	for {
+		if isNew {
+			fmt.Print("  给密钥文件设一个密码（至少 14 位，含大小写字母、数字和符号）: ")
+		} else {
+			fmt.Print("  密钥文件密码: ")
+		}
+		pw, err := readHidden()
 		if err != nil {
 			return "", err
 		}
-		if pw != again {
-			return "", fmt.Errorf("两次输入不一致")
+		if isNew {
+			if err := validatePassword(pw); err != nil {
+				fmt.Printf("  ✗ %v\n", err)
+				continue
+			}
+			fmt.Print("  再输一次: ")
+			again, err := readHidden()
+			if err != nil {
+				return "", err
+			}
+			if pw != again {
+				fmt.Println("  ✗ 两次输入不一致，请重试")
+				continue
+			}
 		}
+		return pw, nil
 	}
-	return pw, nil
 }
 
 func runAdd(kind, keyfile string) error {

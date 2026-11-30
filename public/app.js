@@ -1,9 +1,6 @@
 const $ = (id) => document.getElementById(id);
 
-const TOKEN = new URLSearchParams(location.search).get("t") || "";
-if (TOKEN && window.history.replaceState) {
-  window.history.replaceState(null, "", location.pathname);
-}
+const TOKEN = window.__TOKEN || "";
 
 function wipeSecrets() {
   for (const id of ["pw", "derivePassword", "deletePassword"]) {

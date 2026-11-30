@@ -2,15 +2,19 @@ package main
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"unicode"
 
 	gethkeystore "github.com/ethereum/go-ethereum/accounts/keystore"
 )
 
-const currentVaultVersion = 3
+const currentVaultVersion = 4
 const vaultFormat = "fun-game-bot-keystore"
 
 type keystorePayload struct {
@@ -20,12 +24,118 @@ type keystorePayload struct {
 	Data    []byte      `json:"data"`
 }
 
-func encryptKeystoreV3(plain []byte, password string, public []VaultMeta) (*Vault, error) {
-	if len(password) < 8 {
-		return nil, fmt.Errorf("密码至少 8 位")
+// validatePassword enforces minimum security requirements for vault passwords.
+func validatePassword(password string) error {
+	if len(password) < 14 {
+		return fmt.Errorf("密码至少 14 位")
+	}
+	var hasUpper, hasLower, hasDigit, hasSpecial bool
+	for _, c := range password {
+		switch {
+		case unicode.IsUpper(c):
+			hasUpper = true
+		case unicode.IsLower(c):
+			hasLower = true
+		case unicode.IsDigit(c):
+			hasDigit = true
+		case unicode.IsPunct(c) || unicode.IsSymbol(c):
+			hasSpecial = true
+		}
+	}
+	if !hasUpper || !hasLower || !hasDigit || !hasSpecial {
+		return fmt.Errorf("密码须包含大写字母、小写字母、数字和符号（例：MyPass#2025!）")
+	}
+	return nil
+}
+
+// encryptVaultV4 uses Argon2id key derivation with a 32-byte salt and AES-256-GCM.
+func encryptVaultV4(plain []byte, password string, public []VaultMeta) (*Vault, error) {
+	salt := make([]byte, 32)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, err
+	}
+
+	v := &Vault{
+		Format:  vaultFormat,
+		Version: currentVaultVersion,
+		Salt:    salt,
+		Public:  public,
 	}
 
 	payload, err := json.Marshal(keystorePayload{vaultFormat, currentVaultVersion, public, plain})
+	if err != nil {
+		return nil, err
+	}
+	defer wipe(payload)
+
+	key := deriveKey(password, salt)
+	defer wipe(key)
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	v.Nonce = nonce
+	v.Cipher = gcm.Seal(nil, nonce, payload, v.aad())
+	return v, nil
+}
+
+func decryptVaultV4(v *Vault, password string) ([]byte, error) {
+	bad := fmt.Errorf("密码不对，或者文件被改动过")
+
+	key := deriveKey(password, v.Salt)
+	defer wipe(key)
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, bad
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, bad
+	}
+
+	plain, err := gcm.Open(nil, v.Nonce, v.Cipher, v.aad())
+	if err != nil {
+		return nil, bad
+	}
+	defer wipe(plain)
+
+	var payload keystorePayload
+	if err := json.Unmarshal(plain, &payload); err != nil {
+		wipe(payload.Data)
+		return nil, bad
+	}
+	outer, _ := json.Marshal(v.Public)
+	inner, _ := json.Marshal(payload.Public)
+	if payload.Format != vaultFormat || payload.Version != currentVaultVersion || !bytes.Equal(outer, inner) || payload.Data == nil {
+		wipe(payload.Data)
+		return nil, bad
+	}
+	return payload.Data, nil
+}
+
+func validateVaultV4(v *Vault) error {
+	bad := fmt.Errorf("密钥文件加密参数损坏")
+	if v.Format != vaultFormat || v.Crypto != nil || len(v.Salt) != 32 || len(v.Nonce) != 12 || len(v.Cipher) < 16 || len(v.Cipher) > maxVaultBytes {
+		return bad
+	}
+	return nil
+}
+
+// --- V3 kept only for migrating existing vaults on first unlock ---
+
+func encryptKeystoreV3(plain []byte, password string, public []VaultMeta) (*Vault, error) {
+	payload, err := json.Marshal(keystorePayload{vaultFormat, 3, public, plain})
 	if err != nil {
 		return nil, err
 	}
@@ -36,7 +146,7 @@ func encryptKeystoreV3(plain []byte, password string, public []VaultMeta) (*Vaul
 	if err != nil {
 		return nil, err
 	}
-	return &Vault{Format: vaultFormat, Version: currentVaultVersion, Crypto: &c, Public: public}, nil
+	return &Vault{Format: vaultFormat, Version: 3, Crypto: &c, Public: public}, nil
 }
 
 func exactKDFInt(value any, want int) bool {
@@ -97,7 +207,7 @@ func decryptKeystoreV3(v *Vault, password string) ([]byte, error) {
 	}
 	outer, _ := json.Marshal(v.Public)
 	inner, _ := json.Marshal(payload.Public)
-	if payload.Format != vaultFormat || payload.Version != currentVaultVersion || !bytes.Equal(outer, inner) || payload.Data == nil {
+	if payload.Format != vaultFormat || payload.Version != 3 || !bytes.Equal(outer, inner) || payload.Data == nil {
 		wipe(payload.Data)
 		return nil, bad
 	}

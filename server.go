@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -79,7 +81,29 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/batch/start", s.guard(s.handleBatchStart, true))
 	mux.HandleFunc("/api/batch/stop", s.guard(s.handleBatchStop, true))
 	mux.HandleFunc("/api/batch/harvest", s.guard(s.handleBatchHarvest, true))
-	mux.Handle("/", uiHandler())
+	// Serve static files; for index.html inject the session token via an inline
+	// script protected by a per-request CSP nonce, so the token never appears in URLs.
+	html := indexHTML()
+	static := uiHandler()
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+			static.ServeHTTP(w, r)
+			return
+		}
+		var nb [16]byte
+		if _, err := rand.Read(nb[:]); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		nonce := base64.StdEncoding.EncodeToString(nb[:])
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self' 'nonce-"+nonce+"'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		inject := fmt.Sprintf("<script nonce=%q>window.__TOKEN=%q;</script>\n  ", nonce, s.token)
+		modified := bytes.Replace(html, []byte("</head>"), []byte(inject+"</head>"), 1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(modified)
+	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		w.Header().Set("Referrer-Policy", "no-referrer")

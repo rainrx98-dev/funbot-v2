@@ -101,10 +101,8 @@ func main() {
 
 	log.Printf("  密钥文件  %s%s", *keyfile, existsNote(ks.Exists()))
 	log.Printf("  环境      %s · chainId %d", Mainnet.Label, mainnetChainID)
-	url := "http://" + ln.Addr().String() + "/?t=" + srv.Token()
-	if noOpen || term.IsTerminal(int(os.Stderr.Fd())) {
-		log.Printf("  分享启动日志或截图前，请遮住完整登录链接（含访问令牌）：\n    %s", url)
-	}
+	url := "http://" + ln.Addr().String() + "/"
+	log.Printf("  页面地址：%s", url)
 	if !noOpen {
 		go openBrowser(url)
 	}

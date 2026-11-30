@@ -16,3 +16,11 @@ func uiHandler() http.Handler {
 	}
 	return http.FileServer(http.FS(sub))
 }
+
+func indexHTML() []byte {
+	b, err := fs.ReadFile(embeddedUI, "public/index.html")
+	if err != nil {
+		panic(err)
+	}
+	return b
+}

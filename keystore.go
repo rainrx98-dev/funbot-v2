@@ -110,6 +110,9 @@ type Keystore struct {
 
 	idle      time.Duration
 	lastTouch time.Time
+
+	failedUnlocks int
+	lockedUntil   time.Time
 }
 
 const defaultPath = "m/44'/60'/0'/0/0"
@@ -251,6 +254,12 @@ func (k *Keystore) Load() error {
 func (k *Keystore) Unlock(password string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+
+	if !k.lockedUntil.IsZero() && time.Now().Before(k.lockedUntil) {
+		remaining := time.Until(k.lockedUntil).Round(time.Second)
+		return fmt.Errorf("密码尝试次数过多，请等待 %s 后再试", remaining)
+	}
+
 	release, err := lockVault(k.path)
 	if err != nil {
 		return err
@@ -264,8 +273,16 @@ func (k *Keystore) Unlock(password string) error {
 	}
 	plain, err := decrypt(k.vault, password)
 	if err != nil {
+		k.failedUnlocks++
+		exp := k.failedUnlocks
+		if exp > 10 {
+			exp = 10
+		}
+		k.lockedUntil = time.Now().Add(time.Duration(1<<uint(exp)) * time.Second)
 		return err
 	}
+	k.failedUnlocks = 0
+	k.lockedUntil = time.Time{}
 
 	defer wipe(plain)
 
@@ -623,7 +640,7 @@ func (k *Keystore) persist(sec *vaultSecret, password string) error {
 			Index: s.Index, Kind: s.Kind, Source: s.source(), Label: s.Label, Address: a.Hex(),
 		})
 	}
-	v, err = encryptKeystoreV3(plain, password, v.Public)
+	v, err = encryptVaultV4(plain, password, v.Public)
 	if err != nil {
 		return err
 	}
@@ -677,15 +694,22 @@ func (v *Vault) aad() []byte {
 	return b
 }
 func validateVault(v *Vault) error {
-	if v == nil || (v.Version != 1 && v.Version != 2 && v.Version != currentVaultVersion) {
+	if v == nil || (v.Version != 1 && v.Version != 2 && v.Version != 3 && v.Version != currentVaultVersion) {
 		return fmt.Errorf("不支持的密钥文件版本")
 	}
-	if v.Version == currentVaultVersion {
+	switch v.Version {
+	case currentVaultVersion:
+		if err := validateVaultV4(v); err != nil {
+			return err
+		}
+	case 3:
 		if err := validateKeystoreV3(v); err != nil {
 			return err
 		}
-	} else if v.Format != "" || v.Crypto != nil || len(v.Salt) != 16 || len(v.Nonce) != 12 || len(v.Cipher) < 16 || len(v.Cipher) > maxVaultBytes {
-		return fmt.Errorf("密钥文件加密参数损坏")
+	default:
+		if v.Format != "" || v.Crypto != nil || len(v.Salt) != 16 || len(v.Nonce) != 12 || len(v.Cipher) < 16 || len(v.Cipher) > maxVaultBytes {
+			return fmt.Errorf("密钥文件加密参数损坏")
+		}
 	}
 	seen := map[common.Address]bool{}
 	for i, m := range v.Public {
@@ -704,7 +728,10 @@ func decrypt(v *Vault, password string) ([]byte, error) {
 	if err := validateVault(v); err != nil {
 		return nil, err
 	}
-	if v.Version == currentVaultVersion {
+	switch v.Version {
+	case currentVaultVersion:
+		return decryptVaultV4(v, password)
+	case 3:
 		return decryptKeystoreV3(v, password)
 	}
 	key := deriveKey(password, v.Salt)
