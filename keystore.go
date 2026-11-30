@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"runtime"
 	"strconv"
@@ -296,6 +297,9 @@ func (k *Keystore) Unlock(password string) error {
 		return err
 	}
 	if k.vault.Version < currentVaultVersion {
+		if err := validatePassword(password); err != nil {
+			log.Printf("  警告：密码不满足新版要求（%v）—— 建议重新导入并设置更强密码", err)
+		}
 		if err := k.persist(&sec, password); err != nil {
 			wipeSeats(seats)
 			return err
@@ -332,6 +336,7 @@ func wipeKey(key *ecdsa.PrivateKey) {
 		key.D.SetInt64(0)
 	}
 	key.X, key.Y = nil, nil
+	runtime.KeepAlive(key)
 }
 
 func (k *Keystore) reloadLocked() error {
