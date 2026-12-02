@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -90,10 +91,18 @@ func unlockFile(f *os.File) {
 func syncDirectory(string) error { return nil }
 
 // lockMemory attempts to prevent the process working set from being paged out.
-// On Windows this requires SeWorkingSetPrivilege; we try and log the result.
+// Called via kernel32 directly because SetProcessWorkingSetSize was added to
+// golang.org/x/sys/windows after v0.48.0.
 func lockMemory() {
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	proc := kernel32.NewProc("SetProcessWorkingSetSize")
 	const minLock = 64 << 20 // 64 MB
-	if err := windows.SetProcessWorkingSetSize(windows.CurrentProcess(), minLock, minLock*4); err != nil {
+	r, _, err := proc.Call(
+		uintptr(^uintptr(0)), // GetCurrentProcess() pseudo-handle
+		uintptr(minLock),
+		uintptr(minLock*4),
+	)
+	if r == 0 {
 		log.Printf("  提示：内存锁定不可用 (%v)，建议开启 BitLocker 全盘加密以防私钥被换出", err)
 	}
 }
